@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>מחשבון אחוזונים — אורך ירך (FL)</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 12px; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin: 12px 0; }
+    label { display: block; margin-top: 10px; font-weight: 700; }
+    input { width: 100%; padding: 10px; font-size: 16px; margin-top: 6px; }
+    button { padding: 10px 14px; font-size: 16px; cursor: pointer; border-radius: 10px; border: 1px solid #444; background: #fff; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .muted { color: #666; }
+    .out { font-size: 18px; line-height: 1.6; }
+    .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; border: 1px solid #aaa; margin-inline-start: 6px; }
+    code { background:#f6f6f6; padding:2px 6px; border-radius:6px; }
+  </style>
+</head>
+<body>
+
+  <h1>מחשבון FL (אורך ירך)</h1>
+  <p class="muted">אופליין. מזינים GW+FL לקבלת אחוזון, או רק FL לקבלת רווח סמך לשבוע היריון.</p>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <label>שבוע היריון (GW) — אופציונלי</label>
+        <input id="gw" type="number" step="0.1" placeholder="לדוגמה: 24.5">
+        <div class="muted">אם ריק → נחשב רווח סמך לשבוע לפי FL</div>
+      </div>
+      <div>
+        <label>FL (ס״מ)</label>
+        <input id="fl" type="number" step="0.01" placeholder="לדוגמה: 4.12">
+      </div>
+    </div>
+
+    <div style="margin-top:12px;">
+      <button id="btn">חשב</button>
+      <span id="status" class="muted" style="margin-right:10px;"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>תוצאה</h2>
+    <div id="result" class="out muted">טוען נתונים…</div>
+  </div>
+
+
+<script>
+/* =========================
+   Settings / file names
+========================= */
+const CURVES_FILE = "curves.csv";
+const INVERSE_FILE = "mu_inverse.csv";
+const SIGMA_CONST_12_30 = 0.06903546;
+
+const GW_MIN = 12, GW_MAX = 40;
+const GW_INV_MIN = 12, GW_INV_MAX = 30;
+
+/* =========================
+   Helpers
+========================= */
+
+// Robust CSV parser: BOM + delimiter ; , tab + trims + removes quotes in headers
+function parseCSV(text) {
+  text = (text ?? "").replace(/^\uFEFF/, "").trim();
+  if (!text) return [];
+
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  if (!lines.length) return [];
+
+  const headerLine = lines[0];
+  const delim = headerLine.includes(";") ? ";" : (headerLine.includes("\t") ? "\t" : ",");
+
+  const headers = headerLine
+    .split(delim)
+    .map(h => h.trim().replace(/^\uFEFF/, "").replace(/^"|"$/g, "")); // ✅ remove quotes
+
+  const rows = [];
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split(delim);
+    if (parts.length < headers.length) continue;
+
+    const obj = {};
+    for (let j = 0; j < headers.length; j++) {
+      const key = headers[j];
+      let val = (parts[j] ?? "").trim().replace(/^"|"$/g, "");
+
+      const num = Number(val);
+      obj[key] = Number.isFinite(num) ? num : val;
+    }
+    rows.push(obj);
+  }
+  return rows;
+}
+
+function normalizeKeys(row) {
+  const out = {};
+  for (const k in row) out[String(k).trim().replace(/^\uFEFF/, "").replace(/^"|"$/g, "")] = row[k];
+  return out;
+}
+
+function clamp(x, a, b){ return Math.max(a, Math.min(b, x)); }
+
+function lerp(x, x0, x1, y0, y1) {
+  if (x1 === x0) return y0;
+  const t = (x - x0) / (x1 - x0);
+  return y0 + t * (y1 - y0);
+}
+
+// Find neighboring by gw, interpolate numeric columns
+function interpByGw(rows, gw) {
+  if (!rows || rows.length < 2) return null;
+  const g = gw;
+
+  if (g <= rows[0].gw) return rows[0];
+  if (g >= rows[rows.length - 1].gw) return rows[rows.length - 1];
+
+  let lo = 0, hi = rows.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].gw <= g) lo = mid; else hi = mid;
+  }
+
+  const a = rows[lo], b = rows[hi];
+  const out = { gw: g };
+
+  for (const k of Object.keys(a)) {
+    const av = a[k], bv = b[k];
+    if (typeof av === "number" && typeof bv === "number") {
+      out[k] = lerp(g, a.gw, b.gw, av, bv);
+    }
+  }
+  return out;
+}
+
+// Normal CDF approximation
+function normCdf(z) {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const d = 0.3989423 * Math.exp(-z*z/2);
+  let p = d*t*(0.3193815 + t*(-0.3565638 + t*(1.781478 + t*(-1.821256 + t*1.330274))));
+  if (z > 0) p = 1 - p;
+  return p;
+}
+
+// Inverse table expects FL -> mu (mu = GW)
+function inverseGwFromFl(invRows, fl) {
+  const rows = invRows
+    .filter(r => typeof r.FL === "number" && typeof r.mu === "number")
+    .sort((a,b) => a.FL - b.FL);
+
+  if (rows.length < 2) return null;
+
+  const x = fl;
+  if (x <= rows[0].FL) return { gw_hat: rows[0].mu, clipped: true };
+  if (x >= rows[rows.length-1].FL) return { gw_hat: rows[rows.length-1].mu, clipped: true };
+
+  let lo = 0, hi = rows.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].FL <= x) lo = mid; else hi = mid;
+  }
+
+  const a = rows[lo], b = rows[hi];
+  const gw_hat = lerp(x, a.FL, b.FL, a.mu, b.mu);
+  return { gw_hat, clipped: false };
+}
+
+function ciFlFromFl(fl) {
+  const z = 1.96;
+  return { fl_low: fl - z*SIGMA_CONST_12_30, fl_high: fl + z*SIGMA_CONST_12_30 };
+}
+
+function classifyByBands(FL, row) {
+  const P3 = row.P3, P10 = row.P10, P90 = row.P90, P97 = row.P97_5;
+  if (![P3,P10,P90,P97].every(Number.isFinite)) return { cls: "לא ניתן לסיווג", band: "" };
+
+  if (FL < P3)   return { cls: "נמוך מאוד", band: "מתחת ל-P3" };
+  if (FL < P10)  return { cls: "נמוך",      band: "בין P3 ל-P10" };
+  if (FL <= P90) return { cls: "תקין",      band: "בין P10 ל-P90" };
+  if (FL <= P97) return { cls: "גבוה",      band: "בין P90 ל-P97.5" };
+  return { cls: "גבוה מאוד", band: "מעל P97.5" };
+}
+
+function computePercentile(FL, row) {
+  const mu = row.mu, sigma = row.sigma;
+  if (!Number.isFinite(mu) || !Number.isFinite(sigma) || sigma <= 0) return null;
+  const z = (FL - mu) / sigma;
+  const p = normCdf(z);
+  return Number.isFinite(p) ? p : null;
+}
+
+function fmt(x, d=2) { return Number.isFinite(x) ? x.toFixed(d) : "—"; }
+function render(html) { document.getElementById("result").innerHTML = html; }
+function setStatus(msg) { document.getElementById("status").textContent = msg; }
+
+function getNum(id) {
+  const v = document.getElementById(id).value.trim();
+  if (v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/* =========================
+   Load data once
+========================= */
+let CURVES = null;
+let INVERSE = null;
+let LOADING = null;
+
+async function fetchText(path) {
+  const r = await fetch(path, { cache: "no-store" });
+  if (!r.ok) throw new Error(`Failed to fetch ${path} (HTTP ${r.status})`);
+  return await r.text();
+}
+
+async function loadAll() {
+  setStatus("טוען קבצים…");
+  render("טוען נתונים…");
+
+  const [cTxt, iTxt] = await Promise.all([fetchText(CURVES_FILE), fetchText(INVERSE_FILE)]);
+
+  // curves
+  let cRaw = parseCSV(cTxt).map(normalizeKeys);
+  if (!cRaw.length) throw new Error("curves.csv empty after parsing.");
+
+  if (!("gw" in cRaw[0])) {
+    throw new Error("curves.csv parsed but missing column gw. Found: " + Object.keys(cRaw[0]).join(", "));
+  }
+
+  CURVES = cRaw
+    .filter(r => typeof r.gw === "number")
+    .sort((a,b) => a.gw - b.gw);
+
+  if (!CURVES.length) throw new Error("curves.csv has no numeric gw rows.");
+
+  // mu_inverse (accept FL+mu OR gw+mu and normalize to FL+mu)
+  let inv = parseCSV(iTxt).map(normalizeKeys);
+  if (!inv.length) throw new Error("mu_inverse.csv empty after parsing.");
+  const keys = Object.keys(inv[0]);
+
+  if (keys.includes("FL") && keys.includes("mu")) {
+    // ok
+  } else if (keys.includes("gw") && keys.includes("mu")) {
+    // detect which is week and which is FL
+    const gwVals = inv.map(r => r.gw).filter(Number.isFinite).sort((a,b)=>a-b);
+    const muVals = inv.map(r => r.mu).filter(Number.isFinite).sort((a,b)=>a-b);
+    const med = arr => arr.length ? arr[Math.floor(arr.length/2)] : NaN;
+
+    const medGw = med(gwVals), medMu = med(muVals);
+    const gwLooksLikeWeek = (medGw >= 10 && medGw <= 40);
+    const muLooksLikeFL   = (medMu >= 0.5 && medMu <= 10);
+
+    if (gwLooksLikeWeek && muLooksLikeFL) {
+      // file is (GW, FL) but named (gw, mu) -> swap to (FL, GW)
+      inv = inv.map(r => ({ FL: r.mu, mu: r.gw }));
+    } else {
+      const gwLooksLikeFL = (medGw >= 0.5 && medGw <= 10);
+      const muLooksLikeWeek = (medMu >= 10 && medMu <= 40);
+      if (gwLooksLikeFL && muLooksLikeWeek) {
+        inv = inv.map(r => ({ FL: r.gw, mu: r.mu }));
+      } else {
+        throw new Error("mu_inverse.csv columns not understood. Found: " + keys.join(", "));
+      }
+    }
+  } else {
+    throw new Error("mu_inverse.csv must include FL+mu OR gw+mu. Found: " + keys.join(", "));
+  }
+
+  INVERSE = inv;
+  const sample = INVERSE.find(r => Number.isFinite(r.FL) && Number.isFinite(r.mu));
+  if (!sample) throw new Error("mu_inverse.csv has no numeric FL/mu rows after normalization.");
+
+  setStatus("נטען ✅");
+  render("הכנס FL (ואם ידוע גם GW) ולחץ חשב.");
+}
+
+/* =========================
+   Main compute
+========================= */
+async function onCalc() {
+  try {
+    if (!CURVES || !INVERSE) {
+      if (!LOADING) LOADING = loadAll();
+      await LOADING;
+    }
+
+    const gw = getNum("gw");
+    const fl = getNum("fl");
+
+    if (gw === null && fl === null) {
+      render("נא להזין GW או FL (או שניהם) ואז ללחוץ חשב.");
+      return;
+    }
+
+    if (gw !== null && (gw < GW_MIN || gw > GW_MAX)) {
+      render(`GW חייב להיות בין ${GW_MIN} ל-${GW_MAX}.`);
+      return;
+    }
+
+    // Mode A: GW + FL
+    if (gw !== null && fl !== null) {
+      const row = interpByGw(CURVES, gw);
+      if (!row) { render("לא הצלחתי להשתמש ב-curves.csv."); return; }
+
+      const p = computePercentile(fl, row);
+      const pctText = (p === null) ? "לא ניתן לחישוב" : (100*p).toFixed(1) + "%";
+      const { cls, band } = classifyByBands(fl, row);
+
+      render(`
+        <div style="font-size:18px; line-height:1.7;">
+          <div><b>קלט:</b> GW=${fmt(gw,1)}, FL=${fmt(fl,2)} ס"מ</div>
+          <div><b>אחוזון משוער:</b> ${pctText}</div>
+          <div><b>סיווג:</b> <span class="pill">${cls}</span> <span style="color:#555;">${band ? "(" + band + ")" : ""}</span></div>
+          <hr/>
+          <div><b>P50:</b> ${fmt(row.P50,2)} |
+               <b>תקין (P10–P90):</b> ${fmt(row.P10,2)} – ${fmt(row.P90,2)} |
+               <b>קיצון (P3–P97.5):</b> ${fmt(row.P3,2)} – ${fmt(row.P97_5,2)}</div>
+        </div>
+      `);
+      return;
+    }
+
+    // Mode B: GW only
+    if (gw !== null && fl === null) {
+      const row = interpByGw(CURVES, gw);
+      if (!row) { render("לא הצלחתי להשתמש ב-curves.csv."); return; }
+
+      render(`
+        <div style="font-size:18px; line-height:1.7;">
+          <div><b>קלט:</b> GW=${fmt(gw,1)}</div>
+          <div><b>FL טיפוסי (P50):</b> ${fmt(row.P50,2)} ס"מ</div>
+          <div><b>טווח תקין (P10–P90):</b> ${fmt(row.P10,2)} – ${fmt(row.P90,2)} ס"מ</div>
+          <div><b>טווח קיצון (P3–P97.5):</b> ${fmt(row.P3,2)} – ${fmt(row.P97_5,2)} ס"מ</div>
+        </div>
+      `);
+      return;
+    }
+
+    // Mode C: FL only -> CI for GW only
+    if (gw === null && fl !== null) {
+      const { fl_low, fl_high } = ciFlFromFl(fl);
+
+      const invLow = inverseGwFromFl(INVERSE, fl_low);
+      const invHigh = inverseGwFromFl(INVERSE, fl_high);
+
+      if (!invLow || !invHigh) {
+        render("לא ניתן לחשב רווח סמך לשבוע (ודא ש-mu_inverse.csv מכסה את טווח ה-FL).");
+        return;
+      }
+
+      let gw_low = invLow.gw_hat;
+      let gw_high = invHigh.gw_hat;
+
+      const clipped = (gw_low < GW_INV_MIN) || (gw_high > GW_INV_MAX);
+      gw_low = clamp(gw_low, GW_INV_MIN, GW_INV_MAX);
+      gw_high = clamp(gw_high, GW_INV_MIN, GW_INV_MAX);
+
+      render(`
+        <div style="font-size:18px; line-height:1.7;">
+          <div><b>קלט:</b> FL=${fmt(fl,2)} ס"מ</div>
+          <div><b>רווח סמך 95% לשבוע היריון (12–30):</b> ${fmt(gw_low,2)} – ${fmt(gw_high,2)} שבועות</div>
+          <div style="color:#555;">
+            <b>σ(12–30)</b> = ${SIGMA_CONST_12_30.toFixed(4)}
+            ${clipped ? " | (הטווח נחתך לגבולות 12–30)" : ""}
+          </div>
+        </div>
+      `);
+      return;
+    }
+
+  } catch (e) {
+    setStatus("שגיאה ❌");
+    render("שגיאה: " + (e?.message ?? e));
+  }
+}
+
+/* =========================
+   Wire up + preload
+========================= */
+document.addEventListener("DOMContentLoaded", () => {
+  const btn = document.getElementById("btn");
+  btn.addEventListener("click", onCalc);
+
+  LOADING = loadAll().catch(err => {
+    setStatus("שגיאה ❌");
+    render("שגיאה בטעינת קבצים: " + (err?.message ?? err) + "<br><br>ודא שהקבצים נמצאים באותה תיקייה ושפתחת דרך שרת מקומי (localhost).");
+  });
+});
+</script>
+
+</body>
+</html>
